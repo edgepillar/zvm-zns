@@ -187,6 +187,7 @@ async function infoOf(apiBase: string): Promise<ChainInfo | null> {
 }
 
 let selectionGeneration = 0
+export const endpointRevision = () => selectionGeneration
 let checking: {url: string; generation: number; promise: Promise<boolean>} | null = null
 
 /** Asks the node for its chain id and its deployment, and classifies the failure when it does not answer. */

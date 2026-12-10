@@ -21,10 +21,11 @@ import {
 } from '../abi'
 import {publicClient, zvmChain} from '@zvm/web/evm'
 import {config} from '@zvm/web/config'
-import {endpoint} from './endpoint'
+import {endpoint, endpointRevision} from './endpoint'
 import {chain} from './chain'
 import {deploymentFor, type Deployment} from './deployment'
-import {nodeOf, tokenId} from './names'
+import {nodeOf, parse, tokenId} from './names'
+import {readSubnameHistoryPage, type SubnameHistoryCursor} from './subnameHistory'
 
 export const YEAR = 31_536_000
 export const DAY = 86_400
@@ -313,32 +314,63 @@ export interface Subname {
   addr: Address | null
 }
 
+export interface SubnamePageCursor {
+  scope: string
+  head: {number: bigint; hash: Hex}
+  history: SubnameHistoryCursor
+}
+
 /**
  * A name's subnames, from the registry's NewOwner events under it. The
  * registry keeps only each label's hash; a subname made on this page also
  * carries its own full name in the resolver's `name` record, which is
  * checked against the node before it is believed.
  */
-export async function subnamesOf(parent: string): Promise<Subname[]> {
+export async function subnamesOf(parent: string, cursor: SubnamePageCursor | null = null) {
   const {d, client} = zns()
+  const revision = endpointRevision(), rpc = endpoint.rpc
+  const current = () => endpointRevision() === revision && endpoint.rpc === rpc && endpoint.chainId === d.chainId
+  const requireCurrent = () => {
+    if (!current()) throw new Error('The selected node changed. Reload subnames.')
+  }
   const parentNode = nodeOf(parent)
-  const newOwner = eNSRegistryAbi.find((x) => x.type === 'event' && x.name === 'NewOwner')!
-  const logs = await client.getLogs({
-    address: d.contracts.ENSRegistry,
-    event: newOwner as any,
-    args: {node: parentNode} as any,
-    fromBlock: BigInt(d.startBlock),
+  const scope = JSON.stringify([parentNode, revision, rpc, d.chainId, d.contracts.ENSRegistry])
+  if (cursor && cursor.scope !== scope) throw new Error('The subname history cursor belongs to another name or node.')
+  const head = cursor?.head ?? await client.getBlock({blockTag: 'latest'})
+  requireCurrent()
+  if (head.number === null || !head.hash) throw new Error('The node did not identify the subname history head.')
+  const blockNumber = head.number, headHash = head.hash
+  const requireHead = async () => {
+    const block = await client.getBlock({blockNumber})
+    requireCurrent()
+    if (block.number !== blockNumber || block.hash !== headHash) throw new Error('Subname history changed. Refresh to start again.')
+  }
+  if (cursor) await requireHead()
+  const {labels, older} = await readSubnameHistoryPage(BigInt(d.startBlock), blockNumber, cursor?.history ?? null, async (fromBlock, toBlock) => {
+    const logs = await client.getContractEvents({address: d.contracts.ENSRegistry, abi: eNSRegistryAbi,
+      eventName: 'NewOwner', args: {node: parentNode}, fromBlock, toBlock, strict: true})
+    return logs.map(({blockNumber, logIndex, args, removed}) => ({blockNumber, logIndex, label: args.label, removed}))
   })
-  const hashes = [...new Set(logs.map((l: any) => l.args.label as Hex))]
+  requireCurrent()
   const rows = await Promise.all(
-    hashes.map(async (lh) => {
+    labels.map(async (lh): Promise<Subname | null> => {
       const node = keccak256(concat([parentNode, lh]))
-      const owner = await client.readContract({address: d.contracts.ENSRegistry, abi: eNSRegistryAbi, functionName: 'owner', args: [node]})
+      const owner = await client.readContract({address: d.contracts.ENSRegistry, abi: eNSRegistryAbi, functionName: 'owner', args: [node], blockNumber})
+      requireCurrent()
       if (owner === zeroAddress) return null
-      const r = await records(node, await client.readContract({address: d.contracts.ENSRegistry, abi: eNSRegistryAbi, functionName: 'resolver', args: [node]}).then((x) => (x === zeroAddress ? null : x)))
-      const full = r.name && nodeOf(r.name) === node ? r.name : null
-      return {labelhash: lh, node, full, owner, addr: r.addr} as Subname
+      const resolver = await client.readContract({address: d.contracts.ENSRegistry, abi: eNSRegistryAbi, functionName: 'resolver', args: [node], blockNumber})
+      requireCurrent()
+      if (resolver === zeroAddress) return {labelhash: lh, node, full: null, owner, addr: null}
+      const [name, addr] = await Promise.all([
+        client.readContract({address: resolver, abi: publicResolverAbi, functionName: 'name', args: [node], blockNumber}).catch(() => ''),
+        client.readContract({address: resolver, abi: publicResolverAbi, functionName: 'addr', args: [node], blockNumber}).catch(() => null),
+      ])
+      const parsedName = parse(name)
+      const full = !parsedName.problem && nodeOf(parsedName.full) === node ? parsedName.full : null
+      return {labelhash: lh, node, full, owner, addr: addr === zeroAddress ? null : addr}
     }),
   )
-  return rows.filter((r): r is Subname => !!r)
+  await requireHead()
+  const next: SubnamePageCursor | null = older ? {scope, head: {number: blockNumber, hash: headHash}, history: older} : null
+  return {rows: rows.filter((r): r is Subname => r !== null), next, blockNumber}
 }

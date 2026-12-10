@@ -7,11 +7,11 @@
 // node: they set its records and make subnames. They are the same wallet
 // unless the holder handed management to someone else; a sale moves both
 // (ZNSRegistrar note 3).
-import {computed, onMounted, ref, watch} from 'vue'
+import {computed, onBeforeUnmount, onMounted, ref, watch} from 'vue'
 import {useRoute} from 'vue-router'
 import {zeroAddress, type Address} from 'viem'
 import {eNSRegistryAbi} from '../abi'
-import {hasZns, endpoint} from '../core/endpoint'
+import {hasZns, endpoint, endpointRevision} from '../core/endpoint'
 import {wallet, askToConnect} from '../core/wallet'
 import {chain} from '../core/chain'
 import {index, historyOf} from '../core/index'
@@ -32,6 +32,7 @@ import {
   type NameState,
   type Records,
   type Subname,
+  type SubnamePageCursor,
   type TokenMeta,
 } from '../core/zns'
 import {
@@ -68,12 +69,56 @@ const resolver = ref<Address | null>(null)
 const rec = ref<Records | null>(null)
 const meta = ref<TokenMeta | null>(null)
 const subs = ref<Subname[]>([])
+const subnameNext = ref<SubnamePageCursor | null>(null)
+const subnameHead = ref<bigint | null>(null)
+const subnameLoading = ref(false)
+const subnameError = ref(false)
 const listing = ref<{price: number; currency: string} | null>(null)
 const loading = ref(true)
 const error = ref('')
+let nameRequest = 0
+let subnameRequest = 0
+
+function resetSubnames() {
+  subnameRequest++
+  subs.value = []
+  subnameNext.value = null
+  subnameHead.value = null
+  subnameLoading.value = false
+  subnameError.value = false
+}
+
+async function loadSubnames(refresh = false) {
+  const name = parsed.value
+  if (name.problem || name.sub.length || !hasZns.value) return
+  if (state.value?.status !== 'registered' && state.value?.status !== 'grace') return
+  if (refresh) resetSubnames()
+  if (subnameLoading.value || (subnameHead.value !== null && !subnameNext.value)) return
+  const request = ++subnameRequest
+  const revision = endpointRevision()
+  const current = () => request === subnameRequest && name.full === parsed.value.full && revision === endpointRevision()
+  subnameLoading.value = true
+  subnameError.value = false
+  try {
+    const page = await subnamesOf(name.full, subnameNext.value)
+    if (!current()) return
+    const rows = new Map(subs.value.map((row) => [row.node, row]))
+    for (const row of page.rows) rows.set(row.node, row)
+    subs.value = [...rows.values()]
+    subnameNext.value = page.next
+    subnameHead.value = page.blockNumber
+  } catch {
+    if (current()) subnameError.value = true
+  } finally {
+    if (current()) subnameLoading.value = false
+  }
+}
 
 async function load(quiet = false) {
   const p = parsed.value
+  const request = ++nameRequest
+  const revision = endpointRevision()
+  const current = () => request === nameRequest && p.full === parsed.value.full && revision === endpointRevision()
   if (p.problem || !hasZns.value) {
     loading.value = false
     return
@@ -82,40 +127,45 @@ async function load(quiet = false) {
   error.value = ''
   try {
     const s = await nameState(p.label)
-    state.value = s
-    const {d, client} = zns()
-    if (isSub.value) {
+    if (!current()) return
+    let owner = s.controller, selectedResolver = s.resolver
+    if (p.sub.length) {
+      const {d, client} = zns()
       const node = nodeOf(p.full)
       const [o, r] = await Promise.all([
         client.readContract({address: d.contracts.ENSRegistry, abi: eNSRegistryAbi, functionName: 'owner', args: [node]}),
         client.readContract({address: d.contracts.ENSRegistry, abi: eNSRegistryAbi, functionName: 'resolver', args: [node]}),
       ])
-      manager.value = o === zeroAddress ? null : o
-      resolver.value = r === zeroAddress ? null : r
-    } else {
-      manager.value = s.controller
-      resolver.value = s.resolver
+      if (!current()) return
+      owner = o === zeroAddress ? null : o
+      selectedResolver = r === zeroAddress ? null : r
     }
-    const [r, m, sn] = await Promise.all([
-      records(nodeOf(p.full), resolver.value),
-      s.status === 'registered' || s.status === 'grace' ? tokenMeta(s.id, s.expires) : Promise.resolve(null),
-      s.status === 'registered' || s.status === 'grace' ? subnamesOf(p.full).catch(() => []) : Promise.resolve([]),
+    const registered = s.status === 'registered' || s.status === 'grace'
+    const [r, m] = await Promise.all([
+      records(nodeOf(p.full), selectedResolver),
+      registered ? tokenMeta(s.id, s.expires) : Promise.resolve(null),
     ])
+    if (!current()) return
+    state.value = s
+    manager.value = owner
+    resolver.value = selectedResolver
     rec.value = r
     meta.value = m
-    subs.value = sn
+    if (!registered || p.sub.length) resetSubnames()
+    else if (subnameHead.value === null && !subnameError.value) void loadSubnames()
     if (s.registrant) primaryName(s.registrant)
-    if (!isSub.value && s.status === 'registered') loadListing(s.id)
+    if (!p.sub.length && s.status === 'registered') void loadListing(s.id, current)
+    else listing.value = null
   } catch (err: any) {
-    error.value = err?.shortMessage ?? err?.message ?? String(err)
+    if (current()) error.value = err?.shortMessage ?? err?.message ?? String(err)
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
   }
 }
 
 // Karum's order book lives in the node, not on chain; a node without the API
 // simply shows no listing.
-async function loadListing(id: bigint) {
+async function loadListing(id: bigint, current: () => boolean) {
   listing.value = null
   if (!endpoint.apiBase) return
   try {
@@ -123,14 +173,21 @@ async function loadListing(id: bigint) {
     const res = await fetch(`${endpoint.apiBase}/api/nft/items/${d.contracts.ZNSRegistrar}/${id}`, {signal: AbortSignal.timeout(6000)})
     if (!res.ok) return
     const item = await res.json()
-    if (item?.listing) listing.value = {price: item.listing.priceNum, currency: item.listing.currency}
+    if (current() && item?.listing) listing.value = {price: item.listing.priceNum, currency: item.listing.currency}
   } catch {
     /* no market on this node */
   }
 }
 
-watch(() => [route.params.name, hasZns.value], () => load(), {immediate: false})
+watch(() => [route.params.name, hasZns.value, endpoint.rpc], () => {
+  resetSubnames()
+  void load()
+})
 onMounted(load)
+onBeforeUnmount(() => {
+  nameRequest++
+  subnameRequest++
+})
 // Registered by someone else while it was on screen, or renewed: the index
 // moving is the cue to read again.
 watch(() => index.version, () => state.value && !run.busy.value && load(true))
@@ -255,14 +312,19 @@ function openSub() {
 }
 async function makeSub() {
   if (!subTarget.value || !subLabel.value || subProblem.value) return
-  const ok = await run.run(subnameCalls(parsed.value.full, subLabel.value, subTarget.value, me.value!, subHand.value), `${subLabel.value}.${parsed.value.full} created`)
+  const parent = parsed.value.full, revision = endpointRevision()
+  const ok = await run.run(subnameCalls(parent, subLabel.value, subTarget.value, me.value!, subHand.value), `${subLabel.value}.${parent} created`)
   if (ok) dialog.value = ''
-  after(ok)
+  if (ok && parent === parsed.value.full && revision === endpointRevision()) resetSubnames()
+  void after(ok)
 }
 async function dropSub(s: Subname) {
   const label = s.full ? s.full.split('.')[0] : null
   if (!label) return
-  after(await run.run([deleteSubnameCall(parsed.value.full, label)], `${s.full} deleted`))
+  const parent = parsed.value.full, revision = endpointRevision()
+  const ok = await run.run([deleteSubnameCall(parent, label)], `${s.full} deleted`)
+  if (ok && parent === parsed.value.full && revision === endpointRevision()) resetSubnames()
+  void after(ok)
 }
 
 function calendar() {
@@ -454,17 +516,27 @@ const textHref = (key: string, v: string) =>
               <span class="grow" />
               <button v-if="isManager" class="btn btn-sm" data-testid="new-sub" @click="openSub"><Icon name="plus" :size="13" /> New subname</button>
             </div>
-            <p v-if="!subs.length" class="text-[13px] text-dim">None yet.</p>
-            <ul v-else class="grid gap-1.5">
+            <ul v-if="subs.length" class="grid gap-1.5">
               <li v-for="s in subs" :key="s.node" class="flex items-center gap-3 text-[13.5px]">
                 <router-link v-if="s.full" :to="`/name/${s.full}`" class="link font-medium">{{ s.full }}</router-link>
                 <span v-else class="mono text-dim">[{{ short(s.labelhash, 6, 4) }}].{{ parsed.full }}</span>
                 <span class="text-dim">→</span>
                 <Addr :address="s.addr ?? s.owner" />
                 <span class="grow" />
-                <button v-if="isManager && s.full" class="icon-btn" title="Delete" :disabled="run.busy.value" @click="dropSub(s)"><Icon name="trash" :size="13" /></button>
+                <button v-if="isManager && s.full" class="icon-btn" title="Delete" :disabled="run.busy.value || subnameLoading || subnameError" @click="dropSub(s)"><Icon name="trash" :size="13" /></button>
               </li>
             </ul>
+            <p class="text-[13px] text-dim" role="status">
+              <span v-if="subnameLoading">Reading subnames…</span>
+              <span v-else-if="subnameError">Subname history could not be read.</span>
+              <span v-else-if="subnameHead !== null && !subs.length">{{ subnameNext ? 'No subnames found so far.' : 'None yet.' }}</span>
+            </p>
+            <div v-if="subnameHead !== null || subnameError" class="flex flex-wrap items-center gap-2">
+              <button v-if="subnameNext && !subnameError" class="btn btn-sm" type="button" :disabled="subnameLoading" @click="loadSubnames()">Search older blocks</button>
+              <button v-if="subnameError" class="btn btn-sm" type="button" @click="loadSubnames()">Retry read</button>
+              <button class="btn btn-sm" type="button" :disabled="subnameLoading" @click="loadSubnames(true)">Refresh subnames</button>
+              <span v-if="subnameHead !== null" class="text-[12px] text-dim">Snapshot at block {{ subnameHead }}</span>
+            </div>
           </section>
 
           <!-- What happened to it. -->
