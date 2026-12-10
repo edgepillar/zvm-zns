@@ -12,7 +12,8 @@
     "preview": "vite preview --port 47801",
     "verify": "node scripts/verify.mjs",
     "test:context": "node --experimental-vm-modules --test-reporter=tap --test test/endpoint-race.test.mjs test/heartbeat-race.test.mjs",
-    "test:subnames": "node --experimental-strip-types --experimental-vm-modules --test test/subname-history.test.mjs"
+    "test:subnames": "node --experimental-strip-types --experimental-vm-modules --test test/subname-history.test.mjs",
+    "test:subname-browser": "node --experimental-strip-types test/subname-history.browser.mjs"
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "^5.2.5",

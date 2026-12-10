@@ -28,6 +28,7 @@ jobs:
 
   web:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: web
@@ -50,3 +51,11 @@ jobs:
       # The build refuses to run without its endpoints; the example has them.
       - run: cp ../.env.example ../.env
       - run: npm run build
+      - name: Build a separate site with the read-only fixture deployment
+        run: |
+          mkdir -p ../deployments
+          set -o noclobber
+          cat test/subname-browser-deployment.json > ../deployments/subname-browser-fixture.json
+          npm exec -- vite build --outDir "$RUNNER_TEMP/zns-subname-browser"
+      - name: Run subname history flows in Chrome against loopback RPC
+        run: npm run test:subname-browser -- "$RUNNER_TEMP/zns-subname-browser"
